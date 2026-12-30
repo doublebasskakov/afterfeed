@@ -1,0 +1,374 @@
+(() => {
+    if (window !== window.top ||
+        !["https://www.instagram.com", "https://instagram.com", "https://m.instagram.com"].includes(location.origin) ||
+        !/^\/(?:reels?\/?|(?:p|reels?|tv)\/[\w-]+\/?|stories\/[\w.]+(?:\/[\w-]+)?\/?)?$/.test(location.pathname) ||
+        document.querySelector('input[type="password" i],input[autocomplete~="one-time-code" i],input[autocomplete*="cc-" i]')) {
+        throw new Error("Откройте ленту на instagram.com в Safari после входа и выберите «Поделиться» → Afterfeed.");
+    }
+(() => {
+  'use strict';
+  if (self !== top || location.protocol !== 'https:' ||
+      !['www.instagram.com','instagram.com','m.instagram.com'].includes(location.host)) return;
+
+  // Run once more to remove the previous overlay and release all players.
+  const prior = document.querySelector('[data-af-root]');
+  if (prior) {
+    prior.dispatchEvent(new Event('af-stop'));
+    return;
+  }
+  function allowed() {
+    return /^\/(?:reels?\/?|(?:p|reels?|tv)\/[\w-]+\/?|stories\/[\w.]+(?:\/[\w-]+)?\/?)?$/.test(location.pathname) &&
+      !document.querySelector('input[type="password" i],input[autocomplete~="one-time-code" i],input[autocomplete*="cc-" i]');
+  }
+  if (!allowed() || !document.body) return;
+  const host = document.createElement('div');
+  host.setAttribute('data-af-root','');
+  host.setAttribute('aria-hidden','true');
+  host.style.cssText='all:initial;position:fixed;inset:0;pointer-events:none;overflow:hidden;isolation:isolate;z-index:2147483646';
+  const root = host.attachShadow({mode:'closed'});
+  document.body.append(host);
+
+  const events = new AbortController();
+  const listen = (target, name, fn) => target.addEventListener(name,fn,{
+    capture:true,passive:true,signal:events.signal
+  });
+  const stack = [];
+  let active=null, armed=false, stopped=false, raf=0, motion=0, scan=-Infinity;
+  let mutedUntil=0, nextAudio=0, mixContext=null, liveVolume=null;
+  const clamp = x => Math.max(0,Math.min(1,x));
+  const alpha = n => Math.max(1/255,.30/(1+.43*n));
+  const covers = (a,b) => a.l<=b.l+.25 && a.r>=b.r-.25 && a.t<=b.t+.25 && a.b>=b.b-.25;
+  const intersects = (a,r) => {
+    a.l=Math.max(a.l,r.left); a.r=Math.min(a.r,r.right);
+    a.t=Math.max(a.t,r.top); a.b=Math.min(a.b,r.bottom);
+  };
+
+  // A layer is anchored to the part of its source that was actually shown.
+  // Never resize the post to the viewport or sample the page around it.
+  function viewport() {
+    const w=innerWidth,h=innerHeight,a={l:0,t:0,r:w,b:h};
+    const seen=new Set();
+    for (const bar of document.querySelectorAll('header,footer,nav,[role=banner],[role=navigation],a[href="/direct/inbox/"],a[href="/reels/"]')) {
+      if (bar.closest('article,[role=article]')) continue;
+      for(let p=bar;p && p!==document.body && !seen.has(p);p=p.parentElement) {
+        seen.add(p);
+        const s=getComputedStyle(p);
+        if (!['fixed','sticky'].includes(s.position)) continue;
+        if (+s.opacity===0 || s.visibility==='hidden') break;
+        const r=p.getBoundingClientRect();
+        if (r.width>w*.55 && r.height<h*.26) {
+          if (r.top<=2) a.t=Math.max(a.t,r.bottom);
+          if (r.bottom>=h-2) a.b=Math.min(a.b,r.top);
+        }
+        if (r.height>h*.55 && r.width<w*.42) {
+          if (r.left<=2) a.l=Math.max(a.l,r.right);
+          if (r.right>=w-2) a.r=Math.min(a.r,r.left);
+        }
+        break;
+      }
+    }
+    host.style.clipPath='inset('+[a.t,w-a.r,h-a.b,a.l].map(n=>n+'px').join(' ')+')';
+    return a;
+  }
+  function geometry(el,r,view) {
+    const a={...view};
+    intersects(a,r);
+    for(let p=el.parentElement;p && p!==document.body;p=p.parentElement) {
+      const s=getComputedStyle(p);
+      if (s.visibility==='hidden' || +s.opacity===0) return null;
+      if (s.overflowX==='visible' && s.overflowY==='visible') continue;
+      const b=p.getBoundingClientRect();
+      if (s.overflowX!=='visible') {
+        a.l=Math.max(a.l,b.left+p.clientLeft); a.r=Math.min(a.r,b.left+p.clientLeft+p.clientWidth);
+      }
+      if (s.overflowY!=='visible') {
+        a.t=Math.max(a.t,b.top+p.clientTop); a.b=Math.min(a.b,b.top+p.clientTop+p.clientHeight);
+      }
+    }
+    const s=getComputedStyle(el), nw=el.videoWidth||el.naturalWidth,nh=el.videoHeight||el.naturalHeight;
+    let x=r.left,y=r.top,w=r.width,h=r.height;
+    if (s.objectFit==='cover' || s.objectFit==='contain') {
+      const k=(s.objectFit==='cover'?Math.max:Math.min)(w/nw,h/nh);
+      const offsets=s.objectPosition.split(/\s+/).map(v=>v.endsWith('%')?parseFloat(v)/100:.5);
+      x+=(w-nw*k)*(offsets[0]??.5); y+=(h-nh*k)*(offsets[1]??.5); w=nw*k; h=nh*k;
+      intersects(a,{left:x,top:y,right:x+w,bottom:y+h});
+    }
+    if (!(a.r-a.l>12 && a.b-a.t>12)) return null;
+    return {a,x,y,w,h};
+  }
+  const encrypted = v => !!(v.mediaKeys || v.webkitKeys || v.srcObject);
+  function choose() {
+    const view=viewport(),w=innerWidth,h=innerHeight;
+    let best=null,high=0;
+    for (const el of document.querySelectorAll('img,video')) {
+      if (location.pathname==='/' && !el.closest('article,main,[role=feed],[role=main],[role=dialog]')) continue;
+      const video=el.tagName==='VIDEO';
+      if (video ? encrypted(el)||el.readyState<2||!el.videoWidth : !el.complete||!el.naturalWidth) continue;
+      if (el.closest('form,header,footer,nav,aside,[aria-hidden=true],[contenteditable=true],a[href^="/direct/"],a[href^="/accounts/"]')) continue;
+      const r=el.getBoundingClientRect();
+      if (r.width<Math.min(174,w*.48) || r.height<125 || r.top>=view.b || r.bottom<=view.t ||
+          r.right<=view.l || r.left>=view.r || r.width>4*w || r.height>5*h) continue;
+      const s=getComputedStyle(el);
+      if (s.visibility==='hidden' || +s.opacity===0) continue;
+      const g=geometry(el,r,view);
+      if (!g) continue;
+      const {l,t,b,r:right}=g.a, x=(l+right)/2,y=(t+b)/2;
+      if (right-l<Math.min(135,r.width*.52) || b-t<Math.min(120,r.height*.46)) continue;
+      const topEl=document.elementFromPoint(x,y);
+      if (!topEl || topEl.closest('form,nav,header,footer,[contenteditable=true]')) continue;
+      if (topEl.closest('[role=dialog],dialog') && !topEl.closest('[role=dialog],dialog').contains(el)) continue;
+      if (s.pointerEvents!=='none' && !document.elementsFromPoint(x,y).includes(el)) continue;
+      let score=(right-l)*(b-t)/(1+2.7*(Math.abs(x/w-.5)+Math.abs(y/h-.5)));
+      if (video) score*=el.paused?1.12:1.55;
+      if (active?.el===el) score*=1.05;
+      if (score>high) {
+        best={el,video,g,r,source:el.currentSrc||'',sound:video && !el.muted && el.volume>0,progress:0,layer:null};
+        high=score;
+      }
+    }
+    return best;
+  }
+  function photograph(item) {
+    const {el,video,g}=item, {a,x,y,w,h}=g;
+    if (video && encrypted(el)) return null;
+    const bw=a.r-a.l,bh=a.b-a.t;
+    const scale=Math.min(devicePixelRatio||1,720/Math.max(bw,bh));
+    const canvas=document.createElement('canvas');
+    canvas.width=Math.max(1,Math.round(bw*scale));
+    canvas.height=Math.max(1,Math.round(bh*scale));
+    const ctx=canvas.getContext('2d');
+    if (!ctx) return null;
+    try {
+      ctx.scale(canvas.width/bw,canvas.height/bh);
+      ctx.drawImage(el,x-a.l,y-a.t,w,h);
+    } catch { return null; }
+    const node=document.createElement('div');
+    node.style.cssText='position:absolute;overflow:hidden;opacity:0;pointer-events:none';
+    Object.assign(node.style,{left:a.l+'px',top:a.t+'px',width:bw+'px',height:bh+'px'});
+    canvas.style.cssText='display:block;width:100%;height:100%';
+    node.append(canvas); root.append(node);
+    return {a,node,canvas,age:0};
+  }
+
+  // Never inspect or duplicate a MediaSource, a stream or an encrypted source.
+  // An ordinary video element can replay its own explicit first-party URL.
+  function playable(value) {
+    if (!value.startsWith('https://')) return false;
+    try {
+      const u=new URL(value);
+      return !u.username && !u.password && !u.port &&
+        /(^|\.)(instagram\.com|cdninstagram\.com|fbcdn\.net)$/.test(u.hostname);
+    } catch { return false; }
+  }
+  function retireVideo(layer) {
+    const v=layer.player;
+    if (!v) return;
+    layer.player=null;
+    v.onplaying=v.onerror=v.onloadedmetadata=v.onencrypted=null;
+    v.pause(); v.removeAttribute('src'); v.load(); v.remove();
+    layer.source?.disconnect(); layer.gain?.disconnect();
+    layer.source=layer.gain=null;
+    layer.canvas.hidden=false; layer.canvas.style.display='block';
+  }
+  function play(layer,gesture) {
+    const v=layer.player;
+    if (!v || layer.busy || document.hidden) return;
+    if (gesture && layer.blocked && layer.control && layer.sound) v.muted=false;
+    layer.busy=true;
+    v.play().then(()=>{
+      layer.busy=false;
+      layer.blocked=v.muted;
+    }).catch(()=>{
+      layer.busy=false;
+      if (layer.player!==v || v.muted) return;
+      layer.blocked=true;
+      v.muted=true;
+      play(layer,false);
+    });
+  }
+  function replay(item,layer) {
+    const {el,source,g}=item;
+    if (!item.video || encrypted(el) || !playable(source)) return;
+    const v=layer.player=document.createElement('video');
+    v.loop=true; v.playsInline=true; v.controls=false; v.disablePictureInPicture=true;
+    v.style.cssText='position:absolute;object-fit:fill;pointer-events:none';
+    Object.assign(v.style,{left:(g.x-g.a.l)+'px',top:(g.y-g.a.t)+'px',width:g.w+'px',height:g.h+'px'});
+    const pos=el.currentTime,rate=el.playbackRate;
+    v.onloadedmetadata=()=>{
+      if (!Number.isFinite(v.duration) || v.duration<=0) { retireVideo(layer); return; }
+      if (Number.isFinite(pos)) v.currentTime=pos%v.duration;
+      if (rate>0 && rate<=3) v.playbackRate=rate;
+    };
+    v.onplaying=()=>{ layer.canvas.style.display='none'; v.style.visibility='visible'; };
+    v.onerror=v.onencrypted=()=>retireVideo(layer);
+    v.style.visibility='hidden';
+    // On iPhone the media volume setter can be read-only. Only attach Web
+    // Audio for same-origin media or if the original already requested CORS.
+    try { v.volume=.4; } catch {}
+    layer.control=Math.abs(v.volume-.4)<.001;
+    if (el.crossOrigin==='anonymous') v.crossOrigin='anonymous';
+    if (mixContext && (v.crossOrigin==='anonymous'||new URL(source).origin===location.origin)) {
+      try {
+        layer.gain=mixContext.createGain();
+        layer.gain.gain.value=.4/Math.sqrt(1+stack.length);
+        layer.source=mixContext.createMediaElementSource(v);
+        layer.source.connect(layer.gain); layer.gain.connect(mixContext.destination);
+        layer.control=true; v.volume=1;
+      } catch { layer.gain=null; }
+    }
+    layer.sound=item.sound;
+    v.muted=!layer.control || !layer.sound;
+    layer.node.append(v);
+    v.src=source;
+    balance();
+    play(layer,false);
+  }
+  function restore() {
+    if (liveVolume && liveVolume.el.volume===liveVolume.applied)
+      try { liveVolume.el.volume=liveVolume.original; } catch {}
+    liveVolume=null;
+  }
+  function balance() {
+    const current=active?.video && !active.el.paused && !active.el.muted && active.el.volume>0 ? active.el:null;
+    if (liveVolume && liveVolume.el!==current) restore();
+    let n=current?1:0;
+    for (const l of stack) if (l.player && !l.player.muted && !l.player.paused && l.player.readyState>=2) n++;
+    const target=.40/Math.sqrt(Math.max(1,n));
+    if (current) {
+      if (!liveVolume) liveVolume={el:current,original:current.volume};
+      try { if (current.volume!==target) current.volume=target; } catch {}
+      liveVolume.applied=current.volume;
+    }
+    for (const l of stack) if (l.player) {
+      if (l.gain) l.gain.gain.setTargetAtTime(target,mixContext.currentTime,.042);
+      else if (l.control) l.player.volume=target;
+    }
+  }
+  function paint(progress) {
+    const preview=active.layer;
+    if (!preview) return;
+    preview.node.style.opacity=String(alpha(0)*progress);
+    for (const l of stack) if (covers(preview.a,l.a)) {
+      const a=alpha(l.age), b=alpha(l.age+1);
+      l.node.style.opacity=String(a+(b-a)*progress);
+    }
+  }
+  function commit() {
+    if (!active) return;
+    const previous=active;
+    if (previous.video && encrypted(previous.el)) {
+      if (previous.layer) {paint(0); previous.layer.node.remove();}
+      restore(); active=null; return;
+    }
+    if (!previous.layer && previous.el.isConnected && previous.el.currentSrc===previous.source)
+      previous.layer=photograph(previous);
+    if (previous.layer) {
+      paint(1);
+      for (const l of stack) if (covers(previous.layer.a,l.a)) l.age++;
+      stack.push(previous.layer);
+    }
+    active=null;
+    restore();
+    if (previous.layer) replay(previous,previous.layer);
+  }
+  function travel(now) {
+    if (!active || !active.el.isConnected || active.source!==active.el.currentSrc) return;
+    const r=active.el.getBoundingClientRect(),a=active.r;
+    if (!r.width || !r.height) return;
+    if (active.entering) {
+      const distance=b=>Math.hypot((b.left+b.right-innerWidth)/2,(b.top+b.bottom-innerHeight)/2);
+      if (distance(r)<=distance(a)+.5) {
+        const g=geometry(active.el,r,viewport());
+        if (g) {active.r=r;active.g=g;}
+        if (now>motion) active.entering=false;
+        return;
+      }
+      active.entering=false;
+    }
+    const progress=clamp(Math.max(Math.abs(r.left-a.left)/Math.max(60,a.width*.43),
+                                  Math.abs(r.top-a.top)/Math.max(80,a.height*.43)));
+    if (progress===active.progress) return;
+    if (progress && active.video && active.layer) {
+      // Refresh the departure frame of an in-place story on a new swipe.
+      if (!active.progress) { active.layer.node.remove();active.layer=null; }
+    }
+    if (progress && !active.layer) active.layer=photograph(active);
+    active.progress=progress; paint(progress);
+  }
+  function update(now,force=false) {
+    if (stopped || !host.isConnected || !allowed()) { stop(); return; }
+    if (!armed || document.hidden) return;
+    travel(now);
+    if (force || now-scan>=(now<motion?27:110)) {
+      scan=now;
+      const next=choose();
+      if (active && (!next || next.el!==active.el || next.source!==active.source)) commit();
+      if (active && next && next.video && !next.el.paused) active.sound=next.sound;
+      if (!active && next) {
+        next.entering=!force && now<motion;
+        active=next;
+      }
+      // A tap can replace a story's node between two animation frames.
+      // Keep only one invisible preview, in the same closed root.
+      if (active && !active.layer && !active.entering && !active.progress)
+        active.layer=photograph(active);
+    }
+    if (now>=nextAudio) {nextAudio=now+120;balance();}
+  }
+  function frame(now) {
+    update(now);
+    if (!stopped) raf=requestAnimationFrame(frame);
+  }
+  function clear() {
+    armed=false;
+    restore();
+    for (const l of stack) retireVideo(l);
+    root.replaceChildren();
+    stack.length=0; active=null;
+    if (mixContext) mixContext.close().catch(()=>{});
+    mixContext=null;
+  }
+  function stop() {
+    if (stopped) return;
+    stopped=true;
+    events.abort(); cancelAnimationFrame(raf);
+    clear(); host.remove();
+  }
+  function interact(e) {
+    if (!e.isTrusted || stopped) return;
+    if (!allowed()) {stop();return;}
+    const now=performance.now();
+    if (e.touches?.length>=3) {mutedUntil=now+500;clear();return;}
+    if (now<mutedUntil || e.touches?.length>1 || e.target.closest?.('input,textarea,form,[contenteditable=true]')) return;
+    if (e.type==='click' || e.type==='touchend') {
+      if (!armed) return;
+      if (!mixContext && window.AudioContext) {
+        try { mixContext=new AudioContext(); } catch {}
+      }
+      if (mixContext?.state==='suspended') mixContext.resume().catch(()=>{});
+      for (const l of stack) if (l.player && (l.blocked||l.player.paused)) play(l,true);
+      return;
+    }
+    armed=true;
+    update(now,true);
+    motion=now+165;
+  }
+  listen(host,'af-stop',stop);
+  listen(window,'pagehide',stop);
+  listen(document,'visibilitychange',()=>{ if (document.hidden) clear(); });
+  listen(document,'volumechange',e=>{
+    if (active?.video && active.el===e.target && active.source===e.target.currentSrc && !e.target.paused)
+      active.sound=!e.target.muted && e.target.volume>0;
+  });
+  listen(window,'popstate',()=>update(performance.now(),true));
+  listen(window,'scroll',()=>{
+    if (!armed) return;
+    const now=performance.now();
+    motion=now+165;
+    update(now);
+  });
+  for (const event of ['pointerdown','touchstart','wheel','touchend','click']) listen(document,event,interact);
+  raf=requestAnimationFrame(frame);
+})();
+})();
+completion();
